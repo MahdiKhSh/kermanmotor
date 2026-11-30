@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+*.tmp
+*.whl
+challenge1*.zip
+data/features.zip
+data/annotation.zip
+data/visual/
+data/encoded/
+data/batches/training/
+data/batches/testing/batch_00[2-9].npz
+data/batches/testing/batch_0[1-9][0-9].npz
+results/gpu_checkpoints/
+results/S0*.joblib
+results/stage1_no_kd_metrics.json

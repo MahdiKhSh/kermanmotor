@@ -14,6 +14,8 @@ from dataset import OUT, inventory
 from features import FPS, PRE, SCALE
 from physics_features import extract_physics
 from student_models import NumericDSTAGCN, NumericGatedTCN, NumericGraphFormer
+from anticipation import AnticipationDetector
+from prepare_visual import open_visual_memmap
 
 CLASS_NAMES = {1: "Person", 2: "Bike", 3: "Motorbike", 4: "Car", 5: "Bus"}
 CLASS_COLORS = {1: "#ff6b6b", 2: "#ffd93d", 3: "#ff9f1c", 4: "#4ecdc4", 5: "#a29bfe"}
@@ -74,8 +76,14 @@ def predict_single_clip_cpu(bundle, det):
     return prob, unc, warn, unknown
 
 
-def replay_clip(det, label, clip_id, bundle, save_path: Path = None):
-    prob, unc, warn, unknown = predict_single_clip_cpu(bundle, det)
+def replay_clip(det, label, clip_id, bundle, save_path: Path = None, visual=None):
+    if isinstance(bundle, AnticipationDetector):
+        prediction = bundle.clip(det, visual)
+        prob, unc, warn, unknown = (prediction[k] for k in ("probability", "uncertainty", "warning", "unknown"))
+        cut = bundle.cut
+    else:
+        prob, unc, warn, unknown = predict_single_clip_cpu(bundle, det)
+        cut = bundle["f1_cut"]
     T = len(det)
     times = np.arange(T) / float(FPS)
     first_warn_idx = int(np.argmax(warn)) if warn.any() else None
@@ -163,7 +171,7 @@ def replay_clip(det, label, clip_id, bundle, save_path: Path = None):
             np.clip(prob[:t + 1] + 0.25 * unc[:t + 1], 0, 1),
             color="#ffa502", alpha=0.25, label=f"Uncertainty ({unc[t]:.2f})",
         )
-        ax_curve.axhline(bundle["f1_cut"], color="#70a1ff", linestyle="--", linewidth=1.2, label="Warning Threshold")
+        ax_curve.axhline(cut, color="#70a1ff", linestyle="--", linewidth=1.2, label="Warning Threshold")
         if first_warn_idx is not None and t >= first_warn_idx:
             ax_curve.axvline(first_warn_t, color="#ff4757", linestyle=":", linewidth=1.5, label="First Warning")
         ax_curve.legend(loc="upper left", fontsize=8, facecolor="#11151c", labelcolor="white")
@@ -190,12 +198,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--clip-index", type=int, default=0, help="Index within official test set (0..459)")
     ap.add_argument("--save", type=Path, default=None, help="Optional .gif or .png output path")
+    ap.add_argument("--mode", choices=("numeric", "visual"), default="numeric")
+    ap.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    ap.add_argument("--operating-point", choices=("f1", "accuracy", "low-far"), default="f1")
     args = ap.parse_args()
 
-    bundle = torch.load(OUT / "numeric_ensemble.pt", map_location="cpu", weights_only=False)
+    detector = AnticipationDetector.load(OUT / f"anticipation_{args.mode}.pt", args.device)
+    detector.set_operating_point(args.operating_point)
     meta, raw, y, _, _, test_idx = inventory()
     gidx = int(test_idx[args.clip_index])
-    replay_clip(raw[gidx], int(y[gidx]), meta[gidx]["clip_id"], bundle, args.save)
+    visual = open_visual_memmap()[gidx] if args.mode == "visual" else None
+    replay_clip(raw[gidx], int(y[gidx]), meta[gidx]["clip_id"], detector, args.save, visual)
 
 
 if __name__ == "__main__":

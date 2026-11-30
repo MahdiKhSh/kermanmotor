@@ -4,6 +4,9 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import torch
+from anticipation import AnticipationDetector
+from gpu_models import teacher_geometry
 from features import geometry
 from motion import motion_descriptor
 from predict import CollisionDetector,read_boxes
@@ -11,6 +14,48 @@ from prepare_dad import ROOT
 
 
 class CausalityTests(unittest.TestCase):
+    def test_visual_geometry_matches_training_encoder(self):
+        boxes = read_boxes(ROOT/"data/batches/testing/batch_001.npz")[:24]
+        nodes, scene = geometry(boxes)
+        n, s = teacher_geometry(torch.tensor(boxes[None]).float())
+        np.testing.assert_allclose(n[0], nodes, atol=2e-6)
+        np.testing.assert_allclose(s[0], scene[:, :s.shape[-1]], atol=2e-6)
+
+    def test_numeric_checkpoint_stream_and_gpu(self):
+        boxes = read_boxes(ROOT/"data/batches/testing/batch_001.npz")
+        boxes = np.tile(boxes, (2, 1, 1))
+        boxes[30] = 0
+        cpu = AnticipationDetector.load(device="cpu").clip(boxes)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        detector = AnticipationDetector.load(device=device)
+        batch = detector.clip(boxes)
+        np.testing.assert_allclose(cpu["probability"], batch["probability"], atol=3e-5)
+        self.assertTrue(batch["unknown"][30])
+        self.assertGreaterEqual(float(batch["uncertainty"][30]), .94999)
+        stream = detector.stream()
+        for t, frame in enumerate(boxes):
+            out = stream.step(frame)
+            self.assertAlmostEqual(out["probability"], batch["probability"][t], delta=3e-5)
+            self.assertEqual(out["warning"], batch["warning"][t])
+
+    def test_visual_checkpoint_future_and_alignment(self):
+        path = ROOT/"results/anticipation_visual.pt"
+        if not path.exists():
+            self.skipTest("Train the optional visual checkpoint first")
+        detector = AnticipationDetector.load(path)
+        boxes = read_boxes(ROOT/"data/batches/testing/batch_001.npz")[:12]
+        rng = np.random.default_rng(55)
+        visual = rng.random((12, 20, 4096), dtype=np.float32)
+        batch = detector.clip(boxes, visual)
+        prefix = detector.clip(boxes[:6], visual[:6])
+        np.testing.assert_allclose(batch["probability"][:6], prefix["probability"], atol=3e-5)
+        with self.assertRaises(ValueError):
+            detector.clip(boxes, visual[:6])
+        visual[:1] = np.nan
+        blackout = detector.clip(boxes[:1], visual[:1])
+        self.assertTrue(blackout["unknown"][0])
+        self.assertTrue(np.isfinite(blackout["probability"][0]))
+
     def test_label_column_not_an_input(self):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)

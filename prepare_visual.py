@@ -17,6 +17,13 @@ ZIP_PATH = DATA / "features.zip"
 
 
 def extract_visual_memmap(zip_path: Path = ZIP_PATH):
+    try:
+        existing = open_visual_memmap()
+    except (FileNotFoundError, ValueError, KeyError):
+        pass
+    else:
+        print(f"Visual memmap already complete: {VIS_MEMMAP} {existing.shape}", flush=True)
+        return
     if not zip_path.exists():
         raise FileNotFoundError(f"Missing {zip_path}")
 
@@ -24,12 +31,6 @@ def extract_visual_memmap(zip_path: Path = ZIP_PATH):
     n_clips = len(meta)
     shape = (n_clips, PRE, 20, 4096)
     VIS_DIR.mkdir(parents=True, exist_ok=True)
-
-    if VIS_MEMMAP.exists() and VIS_META.exists():
-        info = json.loads(VIS_META.read_text())
-        if info.get("shape") == list(shape) and info.get("complete") is True:
-            print(f"Visual memmap already complete: {VIS_MEMMAP} {shape}", flush=True)
-            return
 
     # Map (part, batch_name, row) -> global clip index
     lookup = {}
@@ -90,7 +91,25 @@ def extract_visual_memmap(zip_path: Path = ZIP_PATH):
 
 def open_visual_memmap():
     info = json.loads(VIS_META.read_text())
-    return np.memmap(VIS_MEMMAP, dtype=np.float16, mode="r", shape=tuple(info["shape"]))
+    shape = tuple(info["shape"])
+    if (not info.get("complete") or shape != (1740, PRE, 20, 4096)
+            or info["dtype"] != "float16" or VIS_MEMMAP.stat().st_size != 2 * np.prod(shape)):
+        raise ValueError("Incomplete DAD visual feature cache. Regenerate it with prepare_visual.py.")
+    return np.memmap(VIS_MEMMAP, dtype=np.float16, mode="r", shape=shape)
+
+
+def archived_appearance(path, index, boxes):
+    """Retrieve the matching full-length appearance clip for a prepared numeric batch."""
+    path = path.resolve()
+    if path.parent not in [(DATA / "batches" / part).resolve() for part in ("training", "testing")]:
+        raise ValueError("Supply original DAD features or --visual-input for an external batch")
+    if not ZIP_PATH.is_file():
+        raise FileNotFoundError(f"Full DAD appearance archive required at {ZIP_PATH}")
+    member = f"features/{path.parent.name}/{path.name}"
+    with zipfile.ZipFile(ZIP_PATH) as archive, np.load(io.BytesIO(archive.read(member)), allow_pickle=False) as batch:
+        if not np.array_equal(batch["det"][index], boxes, equal_nan=True):
+            raise ValueError("Archived appearance and supplied detections do not match")
+        return batch["data"][index]
 
 
 if __name__ == "__main__":

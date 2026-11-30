@@ -1,4 +1,4 @@
-"""Cross-validated training and CPU scenario evaluation for the numeric ensemble."""
+"""Cross-validated training and scenario evaluation for the graph student ensemble."""
 import argparse
 import copy
 import hashlib
@@ -28,6 +28,7 @@ from metrics import accuracy_cut, bootstrap, metrics, recall_mean_tta, threshold
 from physics_features import extract_physics
 from student_models import NumericDSTAGCN, NumericGatedTCN, NumericGraphFormer
 from supervision import CLASSES
+from anticipation import resolve_device
 
 
 def improved_participant_targets(meta, raw, train_indices):
@@ -189,8 +190,6 @@ class FastNumericDataset(Dataset):
             node = np.array(self.nodes[idx], dtype=np.float32, copy=True)
             sc = np.array(self.scene[idx], dtype=np.float32, copy=True)
 
-        sc = np.clip((sc - self.mu) / self.sd, -6.0, 6.0)
-
         if self.augment:
             # 1. Fast vectorized random object drop (12%)
             if np.random.rand() < 0.5:
@@ -203,11 +202,15 @@ class FastNumericDataset(Dataset):
                 node[..., 1] = np.where(valid, 1.0 - node[..., 1], 0.0)
                 for col in (6, 8, 10, 12, 14, 16, 30):
                     node[..., col] = -node[..., col]
+                # Each scene window contains the signed horizontal ego velocity.
+                sc[..., 9::(sc.shape[-1] // 4)] *= -1
             # 3. Mild Gaussian feature jitter
             if np.random.rand() < 0.5:
-                node[..., 1:43] += np.random.normal(0.0, 0.012, size=node[..., 1:43].shape).astype(np.float32)
+                for cols in (slice(1, 29), slice(30, 41)):
+                    node[..., cols] += np.random.normal(0.0, 0.012, size=node[..., cols].shape).astype(np.float32)
                 node *= (node[..., :1] > 0.5)
 
+        sc = np.clip((sc - self.mu) / self.sd, -6.0, 6.0)
         return node, sc, label, ot, tp
 
 
@@ -350,9 +353,8 @@ def train_student_fold(arch: str, fold_id: int, nodes, scene, y, tr_idx, va_idx,
     return spec, best_va
 
 
-def run_ensemble_cpu(specs, weights, nodes, scene, idx=None, var_scale=1.0, logit_center=0.0):
-    """Run Numeric-Only Student ensemble strictly on CPU with variance-restored logit scaling."""
-    device = torch.device("cpu")
+def run_ensemble(specs, weights, nodes, scene, idx=None, var_scale=1.0, logit_center=0.0, device="auto"):
+    device = resolve_device(str(device))
     idx = np.arange(len(nodes)) if idx is None else np.asarray(idx)
     curves, w_list = [], []
     for arch, w_arch in weights.items():
@@ -375,6 +377,10 @@ def run_ensemble_cpu(specs, weights, nodes, scene, idx=None, var_scale=1.0, logi
     mixed_prob = expit(mixed_logit)
     disagreement = np.sqrt(np.tensordot(w_arr, (stacked - mixed_prob[None]) ** 2, axes=(0, 0)))
     return mixed_prob, disagreement
+
+
+def run_ensemble_cpu(specs, weights, nodes, scene, idx=None, var_scale=1.0, logit_center=0.0):
+    return run_ensemble(specs, weights, nodes, scene, idx, var_scale, logit_center, device="cpu")
 
 
 def benchmark_cpu_latency(specs, raw_sample):
@@ -435,7 +441,7 @@ def train_restricted_scenario(s_name, meta, y, train_base, val_base, test_idx,
         sp, vp = train_student_fold(
             arch, 90 + arch_idx, nodes, scene, y, tr_s, va_s,
             pert_map, nodes_pert, scene_pert, obj_targets,
-            teacher_prob_global if s_name != "S08" else None,
+            None,  # The full-data teacher also saw clips excluded by each restriction.
             device, epochs=30, batch_size=24, lr=5.5e-4, kd_weight=0.45, seed=300 + arch_idx * 50,
         )
         specs.append(sp)
@@ -449,7 +455,7 @@ def train_restricted_scenario(s_name, meta, y, train_base, val_base, test_idx,
     density = np.array([m["initial_density"] for m in meta])
     d_cut = float(np.quantile(density[train_base], 0.75))
     sub = test_idx[density[test_idx] >= d_cut] if s_name == "S08" else test_idx
-    te_mix, _ = run_ensemble_cpu(specs, w, nodes, scene, sub)
+    te_mix, _ = run_ensemble(specs, w, nodes, scene, sub, device=device)
     te_sm = causal_smooth(te_mix, 0.4, prior)
     res = metrics(y[sub], te_sm, f1_c)
     res["recall_integrated_mtta_s"] = recall_mean_tta(y[sub], te_sm)
@@ -466,10 +472,12 @@ def main():
     parser.add_argument("--lr", type=float, default=5.5e-4)
     parser.add_argument("--kd-weight", type=float, default=0.55)
     parser.add_argument("--repeats", type=int, default=2)
+    parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    parser.add_argument("--benchmark-cpu", action="store_true")
     args = parser.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"V2 Training on {device} | Repeats={args.repeats}x5-Fold | CPU Inference at Test Time!", flush=True)
+    device = resolve_device(args.device)
+    print(f"Student training and evaluation on {device}, repeats={args.repeats} x 5 folds", flush=True)
 
     meta, raw, y, tr_base, va_base, test_idx = inventory()
     train_all = np.array([i for i, m in enumerate(meta) if m["part"] == "training"], dtype=np.int64)
@@ -619,14 +627,14 @@ def main():
     }
 
     def eval_on(n_arr, s_arr, idx_arr, labels_true):
-        mixed, disag = run_ensemble_cpu(
+        mixed, disag = run_ensemble(
             all_specs, weights, n_arr, s_arr, idx_arr,
-            var_scale=var_scale, logit_center=logit_center,
+            var_scale=var_scale, logit_center=logit_center, device=device,
         )
         sm = causal_smooth(mixed, alpha, prior)
         prob = expit(cal_a * logit(sm.clip(1e-5, 1 - 1e-5)) + cal_b)
         dist = np.mean(((s_arr[idx_arr] - ood_center) / ood_spread) ** 2, axis=-1)
-        no_box = n_arr[idx_arr, ..., 0].sum(axis=-1) == 0
+        no_box = s_arr[idx_arr, :, 0] == 0
         unk = no_box | (dist > ood_cut)
         ent = -(prob * np.log2(prob.clip(1e-6, 1 - 1e-6)) + (1 - prob) * np.log2((1 - prob).clip(1e-6, 1 - 1e-6)))
         unc = np.maximum(np.clip(0.70 * ent + disag, 0.0, 1.0), unk * 0.95)
@@ -643,7 +651,7 @@ def main():
     results["S01_accuracy_point"] = metrics(y_te, prob_s01, acc_cut)
     results["S01_conservative_point"] = metrics(y_te, prob_s01, strict_cut)
 
-    print("\n================ V2 LUPI NUMERIC STUDENT (CPU) ================", flush=True)
+    print(f"\nNumeric graph student on {device}", flush=True)
     print(f"S01 Test AP:        {res_s01['ap']*100:.2f}%  (Old: 51.16% | V1: 55.30%)", flush=True)
     print(f"S01 Test AUROC:     {res_s01['auroc']*100:.2f}%  (Old: 68.66% | V1: 69.52%)", flush=True)
     print(f"S01 Test F1:        {res_s01['f1']*100:.2f}%  (Old: 55.51% | V1: 57.48%)", flush=True)
@@ -658,7 +666,7 @@ def main():
         n_p, s_p = encode_physics_all(changed, mode="S01")
         _, _, _, res_m = eval_on(n_p, s_p, np.arange(len(test_idx)), y_te)
         results[mode] = res_m
-        print(f"{mode} (CPU): AP={res_m['ap']*100:.2f}% AUC={res_m['auroc']*100:.2f}% "
+        print(f"{mode} ({device}): AP={res_m['ap']*100:.2f}% AUC={res_m['auroc']*100:.2f}% "
               f"F1={res_m['f1']*100:.2f}% Acc={res_m['accuracy']*100:.2f}%", flush=True)
 
     for s_rest in ("S06", "S07", "S08"):
@@ -668,7 +676,7 @@ def main():
             obj_targets, teacher_prob_global, device,
         )
         results[s_rest] = res_r
-        print(f"{s_rest} (CPU): AP={res_r['ap']*100:.2f}% AUC={res_r['auroc']*100:.2f}% "
+        print(f"{s_rest} ({device}): AP={res_r['ap']*100:.2f}% AUC={res_r['auroc']*100:.2f}% "
               f"F1={res_r['f1']*100:.2f}% Acc={res_r['accuracy']*100:.2f}%", flush=True)
 
     results["S10"] = {}
@@ -676,8 +684,8 @@ def main():
         stop = min(PRE, PRE - int(sec * FPS) + 1)
         results["S10"][str(sec)] = metrics(y_te, prob_s01[:, :stop], f1_cut)
 
-    results["cpu_benchmark"] = benchmark_cpu_latency(all_specs, raw[test_idx[:10]])
-    print("CPU benchmark:", results["cpu_benchmark"], flush=True)
+    if args.benchmark_cpu:
+        results["cpu_benchmark"] = benchmark_cpu_latency(all_specs, raw[test_idx[:10]])
 
     (OUT / "ensemble_metrics.json").write_text(json.dumps(results, indent=2))
     np.savez_compressed(

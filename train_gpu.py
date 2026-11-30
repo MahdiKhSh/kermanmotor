@@ -177,12 +177,17 @@ def train_one_fold(arch: str, fold: int, tr_idx, va_idx, te_idx, vis_mm, nodes, 
     ckpt_path = (save_dir / f"{arch}_fold{fold}.pt") if save_dir is not None else None
     if ckpt_path is not None and ckpt_path.exists():
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        model = build_model(arch, nodes.shape[-1], d_scene).to(device)
-        model.load_state_dict(ck["state_dict"])
-        va_prob = predict_loader(model, va_loader, device)
-        te_prob = predict_loader(model, te_loader, device)
-        print(f"[{arch.upper()} F{fold}] Resumed checkpoint (best_score={ck['best_score']:.4f}@{ck['best_ep']})", flush=True)
-        return va_prob, te_prob
+        same_rows = (np.array_equal(ck.get("train_indices", tr_idx), tr_idx)
+                     and np.array_equal(ck.get("validation_indices", va_idx), va_idx))
+        if (same_rows and ck["arch"] == arch and ck["fold"] == fold
+                and np.array_equal(ck["mu"], mu) and np.array_equal(ck["sd"], sd)):
+            model = build_model(arch, nodes.shape[-1], d_scene).to(device)
+            model.load_state_dict(ck["state_dict"])
+            va_prob = predict_loader(model, va_loader, device)
+            te_prob = predict_loader(model, te_loader, device)
+            print(f"[{arch.upper()} F{fold}] Resumed checkpoint (best_score={ck['best_score']:.4f}@{ck['best_ep']})", flush=True)
+            return va_prob, te_prob
+        print(f"[{arch.upper()} F{fold}] Training split changed, fitting a new checkpoint", flush=True)
 
     model = build_model(arch, nodes.shape[-1], d_scene).to(device)
     ema = ModelEMA(model, decay=0.985)
@@ -272,6 +277,8 @@ def train_one_fold(arch: str, fold: int, tr_idx, va_idx, te_idx, vis_mm, nodes, 
         torch.save({
             "arch": arch,
             "fold": fold,
+            "train_indices": tr_idx,
+            "validation_indices": va_idx,
             "state_dict": best_state,
             "mu": mu,
             "sd": sd,

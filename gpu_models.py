@@ -173,6 +173,57 @@ class CausalTransformerBlock(nn.Module):
         return x
 
 
+def teacher_geometry(det):
+    """Batched torch equivalent of the node and instantaneous scene inputs in features.geometry."""
+    b = (det[..., :4] / det.new_tensor([1280, 720, 1280, 720])).nan_to_num().clamp(0, 1)
+    wh = (b[..., 2:] - b[..., :2]).clamp_min(0)
+    valid = (wh > 0).all(-1)
+    area = wh.prod(-1)
+    xy = .5 * (b[..., 2:] + b[..., :2])
+    cls = det[..., 4].nan_to_num(nan=-1.)
+    t = torch.arange(b.shape[1], device=b.device)
+    prev = (t - 4).clamp_min(0)
+    elapsed = (t - prev).clamp_min(1)[:, None] / 20.
+    delta = xy.unsqueeze(-2) - xy[:, prev].unsqueeze(-3)
+    cost = delta.norm(dim=-1) + .45 * (wh.unsqueeze(-2) - wh[:, prev].unsqueeze(-3)).abs().sum(-1)
+    cost += .2 * (cls.unsqueeze(-1) != cls[:, prev].unsqueeze(-2)) + 10 * (~valid[:, prev].unsqueeze(-2))
+    error, match = cost.min(-1)
+    matched = (error < .17) & valid & (t >= 4)[:, None]
+    old_xy = xy[:, prev].gather(-2, match[..., None].expand_as(xy))
+    velocity = ((xy - old_xy) / elapsed[..., None]).clamp(-2, 2) * matched[..., None]
+    growth = (((area + .0001) / (area[:, prev].gather(-1, match) + .0001)).log()
+              / elapsed).clamp(-5, 5) * matched
+    dist = (xy.unsqueeze(-2) - xy.unsqueeze(-3)).norm(dim=-1)
+    pairs = valid.unsqueeze(-1) & valid.unsqueeze(-2) & ~torch.eye(b.shape[-2], device=b.device, dtype=torch.bool)
+    nearest, j = dist.masked_fill(~pairs, 2).min(-1)
+    rel = (xy - xy.gather(-2, j[..., None].expand_as(xy))) * pairs.any(-1)[..., None]
+    dv = velocity - velocity.gather(-2, j[..., None].expand_as(xy))
+    approach = -(rel * dv).sum(-1) / rel.norm(dim=-1).clamp_min(.02)
+    approach *= matched & matched.gather(-1, j) & pairs.any(-1)
+    inter = (torch.minimum(b[..., 2:].unsqueeze(-2), b[..., 2:].unsqueeze(-3))
+             - torch.maximum(b[..., :2].unsqueeze(-2), b[..., :2].unsqueeze(-3))).clamp_min(0).prod(-1)
+    overlap = ((inter / (area.unsqueeze(-1) + area.unsqueeze(-2) - inter).clamp_min(1e-8)) * pairs).amax(-1)
+    center = 1 - 2 * (xy[..., 0] - .5).abs()
+    classes = cls[..., None] == torch.arange(1, 6, device=b.device)
+    size = area.sqrt()
+    node = torch.cat([valid[..., None], xy, wh, size[..., None], velocity, growth[..., None] / 5,
+                      matched[..., None], center[..., None], b[..., 3:4], rel,
+                      (nearest * pairs.any(-1))[..., None], approach[..., None], overlap[..., None], classes], -1)
+    node *= valid[..., None]
+    motion = velocity.abs().sum(-1)
+    proximity = ((-8 * dist).exp() * pairs).amax(-1)
+    obs = torch.stack([size, size * center, b[..., 3], center, *velocity.abs().unbind(-1), motion,
+                       growth.relu()/5, (-growth).relu()/5, proximity, overlap, approach.relu(),
+                       rel[..., 0].abs(), matched, xy[..., 0] < .35, xy[..., 0] > .65], -1) * valid[..., None]
+    count = valid.sum(-1, keepdim=True)
+    scene = [count / 19, (classes & valid[..., None]).sum(-2) / 19,
+             obs.sum(-2) / count.clamp_min(1), obs.amax(-2)]
+    for relevance in (size * center, motion * size, proximity * (.1 + approach.relu())):
+        index = relevance.masked_fill(~valid, -1).argmax(-1, keepdim=True)
+        scene.append(node[..., 1:17].gather(-2, index[..., None].expand(*index.shape, 16)).squeeze(-2))
+    return node, torch.cat(scene, -1)
+
+
 class LATTEGraphFormer(nn.Module):
     """Visual-geometric spatio-temporal graph transformer with causal memory."""
     def __init__(self, vis_dim: int = 4096, node_dim: int = 22, scene_dim: int = 86,

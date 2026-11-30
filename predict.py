@@ -1,8 +1,8 @@
-"""Predict from numeric DAD boxes on CPU.
+"""Predict from DAD boxes or aligned visual features using the GPU when available.
 
 python predict.py --input data/batches/testing/batch_001.npz --index 0
 python predict.py --input path/to/000001.txt --replay
-For online use: detector = CollisionDetector.load(); stream = detector.stream();
+For online use: detector = AnticipationDetector.load(); stream = detector.stream();
 result = stream.step(boxes)  # [N,6] pixel xyxy, class, track ID; 1280x720, 20 Hz.
 """
 import argparse
@@ -23,6 +23,7 @@ from motion import motion_descriptor
 from refine import motion_features, smooth
 from supervision import CLASSES
 from temporal import load_tcn, tcn_curve, temporal_context
+from anticipation import AnticipationDetector, stacked_frame
 
 
 def scaled(p, coef):
@@ -46,8 +47,12 @@ class CollisionDetector:
         self.strict = self.temporal.get("strict",package["strict"])
 
     @classmethod
-    def load(cls, path=OUT/"collision_model.joblib"):
-        return cls(joblib.load(path))
+    def load(cls, path=OUT/"collision_model.joblib", device="auto"):
+        if Path(path).suffix == ".joblib":
+            if device == "cuda":
+                raise ValueError("The legacy joblib model requires --device cpu or auto")
+            return cls(joblib.load(path))
+        return AnticipationDetector.load(path, device)
 
     def set_operating_point(self,mode):
         self.cut = {"f1":self.temporal.get("cut",self.p["cut"]),"low-far":self.strict,
@@ -99,18 +104,6 @@ class CollisionDetector:
 
     def stream(self):
         return RiskStream(self)
-
-
-def stacked_frame(frame):
-    a = np.asarray(frame,dtype=np.float32)
-    if a.size == 0:
-        return np.zeros((19,6),dtype='float32')
-    if a.ndim!=2 or a.shape[1]!=6:
-        raise ValueError("Each object must be [x1,y1,x2,y2,class,track]")
-    if len(a)>19:
-        wh = np.maximum(0,a[:,2:4]-a[:,:2])
-        a = a[np.argsort(-wh.prod(1),kind="stable")[:19]]
-    return np.pad(a,((0,19-len(a)),(0,0)))
 
 
 def aggregate(frame,history,windows):
@@ -281,14 +274,42 @@ if __name__=="__main__":
     parser = argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--input",type=Path,required=True)
     parser.add_argument("--index",type=int,default=0)
-    parser.add_argument("--model",type=Path,default=OUT/"collision_model.joblib")
+    parser.add_argument("--model",type=Path,help="Override the checkpoint selected for the input modality")
+    parser.add_argument("--device",choices=("auto","cuda","cpu"),default="auto")
+    parser.add_argument("--mode",choices=("auto","numeric","visual"),default="auto",
+                        help="Auto uses visual features when the input NPZ includes DAD's data tensor")
+    parser.add_argument("--visual-input",type=Path,help="Aligned [T,20,4096] or [B,T,20,4096] NPY file")
     parser.add_argument("--replay",action="store_true")
     parser.add_argument("--operating-point",choices=("f1","accuracy","low-far"),default="f1")
     args = parser.parse_args()
     boxes = read_boxes(args.input,args.index)
-    detector = CollisionDetector.load(args.model)
+    visual = None
+    if args.visual_input is not None:
+        visual = np.load(args.visual_input, mmap_mode="r", allow_pickle=False)
+    elif args.mode != "numeric" and args.input.suffix.lower() == ".npz" and (
+        args.model is None or args.model.suffix != ".joblib"
+    ):
+        with np.load(args.input, allow_pickle=False) as archive:
+            if "data" in archive:
+                visual = archive["data"]
+    if args.mode == "visual" and visual is None:
+        from prepare_visual import archived_appearance
+        try:
+            visual = archived_appearance(args.input, args.index, boxes)
+        except (FileNotFoundError, ValueError, KeyError) as error:
+            parser.error(str(error))
+    if args.mode == "numeric" and visual is not None:
+        parser.error("--visual-input requires auto or visual mode")
+    if visual is not None:
+        visual = visual[args.index] if visual.ndim == 4 else visual
+        if visual.shape != (len(boxes), 20, 4096):
+            parser.error("Appearance must contain one [20,4096] tensor per detection frame")
+    mode = "visual" if visual is not None else "numeric"
+    detector = CollisionDetector.load(args.model or OUT/f"anticipation_{mode}.pt", args.device)
     detector.set_operating_point(args.operating_point)
-    prediction = detector.clip(boxes)
+    if visual is not None and not isinstance(detector, AnticipationDetector):
+        parser.error("The legacy model accepts numeric detections only")
+    prediction = detector.clip(boxes) if visual is None else detector.clip(boxes, visual)
     if args.replay:
         replay(boxes,prediction)
     else:
